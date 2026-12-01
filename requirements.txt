@@ -1,0 +1,9 @@
+beautifulsoup4
+colorama
+curl_cffi
+fastapi
+pillow
+pydantic
+qrcode
+requests
+uvicorn[standard]
