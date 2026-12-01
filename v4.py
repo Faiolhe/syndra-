@@ -129,6 +129,17 @@ elif LEGACY_DOWNLOAD_DIR.is_dir() and DOWNLOAD_DIR.is_dir():
     print(Fore.YELLOW + f"Pasta antiga de downloads preservada em: {LEGACY_DOWNLOAD_DIR}")
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
+def device_download_dir(device_id: str) -> Path:
+    if device_id == "legacy":
+        folder_name = "legacy"
+    elif re.fullmatch(r"[a-f0-9]{32}", device_id or ""):
+        folder_name = device_id
+    else:
+        raise HTTPException(status_code=400, detail="Identificador de dispositivo inválido.")
+    root = DOWNLOAD_DIR / folder_name
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -584,10 +595,10 @@ def baixar_imagem_unica(idx: int, img_url: str, pasta_destino: Path, referer: st
     except Exception: pass
     return None
 
-def executar_tarefa_download(task_id: str, manga_titulo: str, fonte: str, capitulos: List[dict], formato: str, nova_copia: bool = False):
+def executar_tarefa_download(task_id: str, manga_titulo: str, fonte: str, capitulos: List[dict], formato: str, download_root: Path, nova_copia: bool = False):
     atualizar_tarefa(task_id, status="running", message="Iniciando downloads...")
     pasta_manga = limpar_nome_arquivo(manga_titulo)
-    pasta_base = DOWNLOAD_DIR / pasta_manga
+    pasta_base = download_root / pasta_manga
     pasta_base.mkdir(parents=True, exist_ok=True)
     total_caps = len(capitulos)
     arquivos_gerados, erros = [], []
@@ -617,7 +628,7 @@ def executar_tarefa_download(task_id: str, manga_titulo: str, fonte: str, capitu
         if formato in ("pdf", "pdf_imagens"):
             caminho_pdf = pasta_base / f"{pasta_manga}_{nome_cap_slug}{sufixo_copia}.pdf"
             if gerar_pdf(arquivos_ordenados, caminho_pdf):
-                arquivos_gerados.append({"name": caminho_pdf.name, "rel_path": caminho_pdf.relative_to(DOWNLOAD_DIR).as_posix(), "type": "pdf"})
+                arquivos_gerados.append({"name": caminho_pdf.name, "rel_path": caminho_pdf.relative_to(download_root).as_posix(), "type": "pdf"})
                 pagina_capa = baixadas_map.get(2) or baixadas_map.get(1)
                 if pagina_capa:
                     gerar_thumb_imagem(pagina_capa, pasta_base / ".thumbs" / f"{caminho_pdf.stem}.jpg")
@@ -630,9 +641,9 @@ def executar_tarefa_download(task_id: str, manga_titulo: str, fonte: str, capitu
         elif formato == "zip":
             caminho_zip = pasta_base / f"{pasta_manga}_{nome_cap_slug}{sufixo_copia}.zip"
             if gerar_zip(arquivos_ordenados, caminho_zip):
-                arquivos_gerados.append({"name": caminho_zip.name, "rel_path": caminho_zip.relative_to(DOWNLOAD_DIR).as_posix(), "type": "zip"})
+                arquivos_gerados.append({"name": caminho_zip.name, "rel_path": caminho_zip.relative_to(download_root).as_posix(), "type": "zip"})
         else:
-            arquivos_gerados.append({"name": f"{nome_cap_slug} ({len(arquivos_ordenados)} págs)", "rel_path": pasta_cap.relative_to(DOWNLOAD_DIR).as_posix(), "type": "folder"})
+            arquivos_gerados.append({"name": f"{nome_cap_slug} ({len(arquivos_ordenados)} págs)", "rel_path": pasta_cap.relative_to(download_root).as_posix(), "type": "folder"})
 
     status_final = "completed" if arquivos_gerados and not erros else ("partial" if arquivos_gerados else "error")
     atualizar_tarefa(task_id, status=status_final, message="Concluído!" if status_final != "error" else "Falha no download", files=arquivos_gerados, errors=erros)
@@ -1884,32 +1895,40 @@ def resposta_imagem_indisponivel() -> Response:
     )
 
 @app.post("/api/download")
-def api_download(req: DownloadRequest):
+def api_download(req: DownloadRequest, device_id: str = Query("legacy")):
     if not req.capitulos: raise HTTPException(status_code=400)
     chapter_limit = PRO_DOWNLOAD_CHAPTER_LIMIT if is_pro_access_token(req.token) else FREE_DOWNLOAD_CHAPTER_LIMIT
     if len(req.capitulos) > chapter_limit:
         raise HTTPException(status_code=400, detail=f"Seu plano permite no máximo {chapter_limit} capítulos por lote.")
+    download_root = device_download_dir(device_id)
     task_id = uuid.uuid4().hex[:10]
     caps_dicts = [{"nome": c.nome, "url": c.url} for c in req.capitulos]
     task_info = {
         "id": task_id, "manga_titulo": req.manga_titulo, "fonte": req.fonte, "formato": req.formato,
         "status": "queued", "message": "Na fila...", "chapter_index": 0, "total_chapters": len(caps_dicts),
         "current_chapter": "", "page_index": 0, "total_pages": 0, "files": [], "errors": [],
-        "created_at": time.time(), "updated_at": time.time()
+        "created_at": time.time(), "updated_at": time.time(), "_device_id": device_id
     }
     with TASKS_LOCK: TASKS[task_id] = task_info
-    DOWNLOAD_EXECUTOR.submit(executar_tarefa_download, task_id, req.manga_titulo, req.fonte, caps_dicts, req.formato, req.nova_copia)
-    return {"task_id": task_id, "task": task_info}
+    DOWNLOAD_EXECUTOR.submit(executar_tarefa_download, task_id, req.manga_titulo, req.fonte, caps_dicts, req.formato, download_root, req.nova_copia)
+    return {"task_id": task_id, "task": {key: value for key, value in task_info.items() if key != "_device_id"}}
 
 @app.get("/api/tasks")
-def api_tasks():
-    with TASKS_LOCK: lista = sorted(TASKS.values(), key=lambda t: t["created_at"], reverse=True)
+def api_tasks(device_id: str = Query("legacy")):
+    with TASKS_LOCK:
+        lista = [
+            {key: value for key, value in task.items() if key != "_device_id"}
+            for task in sorted(TASKS.values(), key=lambda t: t["created_at"], reverse=True)
+            if task.get("_device_id", "legacy") == device_id
+        ]
     return {"tasks": lista}
 
 @app.delete("/api/tasks/{task_id}")
-def api_delete_task(task_id: str):
+def api_delete_task(task_id: str, device_id: str = Query("legacy")):
     with TASKS_LOCK:
         if task_id in TASKS:
+            if TASKS[task_id].get("_device_id", "legacy") != device_id:
+                raise HTTPException(status_code=404)
             if TASKS[task_id]["status"] == "running": raise HTTPException(status_code=409)
             del TASKS[task_id]; return {"ok": True}
     raise HTTPException(status_code=404)
@@ -1936,41 +1955,43 @@ def extrair_thumb_pdf(pdf_path: Path, thumb_path: Path, page_idx: int = 1) -> Op
     except Exception: return None
 
 @app.get("/api/library")
-def api_library():
+def api_library(device_id: str = Query("legacy")):
     obras = []
-    if not DOWNLOAD_DIR.exists(): return {"library": []}
-    for pasta in sorted(DOWNLOAD_DIR.iterdir()):
+    root = device_download_dir(device_id)
+    if not root.exists(): return {"library": []}
+    for pasta in sorted(root.iterdir()):
         if not pasta.is_dir() or pasta.name.startswith('.'): continue
         itens, cover_rel = [], None
         for item in sorted(pasta.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
             if item.name.startswith('.'): continue
-            rel = item.relative_to(DOWNLOAD_DIR).as_posix()
+            rel = item.relative_to(root).as_posix()
             if item.is_file():
                 chap_cov = None
                 if item.suffix.lower() == '.pdf':
                     th = extrair_thumb_pdf(item, pasta / '.thumbs' / f'{item.stem}.jpg', 1)
                     if th:
-                        chap_cov = th.relative_to(DOWNLOAD_DIR).as_posix()
+                        chap_cov = th.relative_to(root).as_posix()
                         if not cover_rel: cover_rel = chap_cov
                 elif item.suffix.lower() in ('.webp','.jpg','.jpeg','.png','.avif') and not cover_rel:
                     cover_rel = rel
                 itens.append({"name": item.name, "type": item.suffix.lstrip('.').lower() or "file", "size_kb": round(item.stat().st_size / 1024, 1), "rel_path": rel, "cover": chap_cov})
             elif item.is_dir():
                 imgs = [f for f in sorted(item.iterdir()) if f.is_file() and f.suffix.lower() in ('.webp','.jpg','.jpeg','.png','.avif')]
-                chap_cov = (imgs[1] if len(imgs) > 1 else imgs[0]).relative_to(DOWNLOAD_DIR).as_posix() if imgs else None
-                if chap_cov and not cover_rel: cover_rel = imgs[0].relative_to(DOWNLOAD_DIR).as_posix()
+                chap_cov = (imgs[1] if len(imgs) > 1 else imgs[0]).relative_to(root).as_posix() if imgs else None
+                if chap_cov and not cover_rel: cover_rel = imgs[0].relative_to(root).as_posix()
                 qtd = len([f for f in item.iterdir() if f.is_file()])
                 itens.append({"name": item.name, "type": "folder", "size_kb": round(sum(f.stat().st_size for f in item.iterdir() if f.is_file()) / 1024, 1), "rel_path": rel, "items_count": qtd, "cover": chap_cov})
         if itens: obras.append({"manga": pasta.name, "cover": cover_rel, "items": itens})
     return {"library": obras}
 
 @app.delete("/api/library")
-def api_delete_library_item(path: str = Query(..., min_length=1, max_length=2048)):
+def api_delete_library_item(path: str = Query(..., min_length=1, max_length=2048), device_id: str = Query("legacy")):
     input_path = Path(path)
     if input_path.is_absolute() or any(part in ("..", ".") or part.startswith(".") for part in input_path.parts):
         raise HTTPException(status_code=400, detail="Esse caminho não pode ser excluído.")
-    root = DOWNLOAD_DIR.resolve()
-    requested = DOWNLOAD_DIR / path
+    device_root = device_download_dir(device_id)
+    root = device_root.resolve()
+    requested = device_root / path
     if requested.is_symlink():
         raise HTTPException(status_code=400, detail="Não é permitido excluir links simbólicos.")
     target = requested.resolve()
@@ -2001,24 +2022,26 @@ def api_delete_library_item(path: str = Query(..., min_length=1, max_length=2048
     return {"ok": True}
 
 @app.get("/api/file")
-def api_file(path: str = Query(...)):
-    alvo = (DOWNLOAD_DIR / path).resolve()
-    try: alvo.relative_to(DOWNLOAD_DIR.resolve())
+def api_file(path: str = Query(...), device_id: str = Query("legacy")):
+    device_root = device_download_dir(device_id)
+    alvo = (device_root / path).resolve()
+    try: alvo.relative_to(device_root.resolve())
     except ValueError: raise HTTPException(status_code=403)
     if not alvo.exists() or not alvo.is_file(): raise HTTPException(status_code=404)
     disp = "inline" if alvo.suffix.lower() == ".pdf" else "attachment"
     return FileResponse(path=alvo, filename=alvo.name, content_disposition_type=disp)
 
 @app.get("/api/offline-chapter-pages")
-def api_offline_chapter_pages(path: str = Query(...)):
-    pasta = (DOWNLOAD_DIR / path).resolve()
-    try: pasta.relative_to(DOWNLOAD_DIR.resolve())
+def api_offline_chapter_pages(path: str = Query(...), device_id: str = Query("legacy")):
+    device_root = device_download_dir(device_id)
+    pasta = (device_root / path).resolve()
+    try: pasta.relative_to(device_root.resolve())
     except ValueError: raise HTTPException(status_code=403)
     if not pasta.exists() or not pasta.is_dir(): raise HTTPException(status_code=404)
     extensoes = {".webp", ".jpg", ".jpeg", ".png", ".avif"}
     paginas = sorted((item for item in pasta.iterdir() if item.is_file() and item.suffix.lower() in extensoes), key=lambda item: item.name.lower())
     if not paginas: raise HTTPException(status_code=404, detail="Nenhuma página offline encontrada.")
-    return {"pages": [item.relative_to(DOWNLOAD_DIR).as_posix() for item in paginas]}
+    return {"pages": [item.relative_to(device_root).as_posix() for item in paginas]}
 
 # =============================================================================
 # 7. INTERFACE WEB EMBUTIDA (Cards Netflix para Downloads & Biblioteca)
@@ -3342,6 +3365,23 @@ HTML_PAGE = r"""<!DOCTYPE html>
     const OFFLINE_FILE_CACHE_NAME = "syndra-pwa-files-v1";
     const OFFLINE_IMAGE_CACHE_NAME = "syndra-pwa-images-v1";
     const API_BASE_STORAGE_KEY = "syndra_api_base_url";
+    const DEVICE_ID_STORAGE_KEY = "syndra_device_id";
+    function createSyndraDeviceId() {
+      try {
+        const stored = localStorage.getItem(DEVICE_ID_STORAGE_KEY) || "";
+        if (/^[a-f0-9]{32}$/.test(stored)) return stored;
+      } catch (_) {}
+      const bytes = new Uint8Array(16);
+      try {
+        crypto.getRandomValues(bytes);
+      } catch (_) {
+        for (let index = 0; index < bytes.length; index++) bytes[index] = Math.floor(Math.random() * 256);
+      }
+      const deviceId = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+      try { localStorage.setItem(DEVICE_ID_STORAGE_KEY, deviceId); } catch (_) {}
+      return deviceId;
+    }
+    const SYNDRA_DEVICE_ID = createSyndraDeviceId();
     let apiBaseOverride = "";
     let apiBaseLoadError = "";
     let apiHealthRequest = null;
@@ -3379,7 +3419,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
       const route = String(path || "");
       const normalizedRoute = route.startsWith("/") ? route : `/${route}`;
       const base = apiBaseOverride && navigator.onLine ? apiBaseOverride : window.location.origin;
-      return `${base}${normalizedRoute}`;
+      const url = new URL(normalizedRoute, `${base}/`);
+      if (url.pathname.startsWith("/api/")) url.searchParams.set("device_id", SYNDRA_DEVICE_ID);
+      return url.href;
+    }
+    function localApiUrl(path) {
+      const url = new URL(String(path || ""), window.location.origin);
+      if (url.pathname.startsWith("/api/")) url.searchParams.set("device_id", SYNDRA_DEVICE_ID);
+      return url.href;
     }
     const nativeFetch = window.fetch.bind(window);
     window.fetch = (input, init) => {
@@ -3405,6 +3452,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       });
     };
     const refreshedDownloadTasks = new Set();
+    const downloadCacheRetryAt = new Map();
     let taskFetchFailed = false;
     const chapterPageSize = 30;
     const textSearch = { query: "", results: [] };
@@ -4032,8 +4080,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
       const cards = history.map(item => {
         const isAnime = item.kind === "anime";
         const ref = item.fonte === "GoMangas" ? "https://gomangas.com/" : "https://mangalivre.to/";
-        const coverUrl = isAnime ? (item.cover || item.banner || "") : item.capa;
-        const imgSrc = coverUrl ? (isAnime ? coverUrl : proxyUrl(coverUrl, ref)) : "";
+        const downloadedWork = isAnime ? null : findDownloadedManga(item.titulo);
+        const imgSrc = isAnime
+          ? item.cover || item.banner || ""
+          : downloadedWork?.cover
+            ? localApiUrl(`/api/file?path=${encodeURIComponent(downloadedWork.cover)}`)
+            : item.capa ? proxyUrl(item.capa, ref) : "";
         const when = timeAgo(item.ts);
         const removeKey = isAnime ? String(item.id) : item.url;
         const animeId = Number(item.id);
@@ -4148,7 +4200,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </div>`;
         }
         const ref = item.fonte === "GoMangas" ? "https://gomangas.com/" : item.mangaUrl;
-        const cover = item.capa ? proxyUrl(item.capa, ref) : "";
+        const downloadedWork = findDownloadedManga(item.titulo);
+        const cover = downloadedWork?.cover
+          ? localApiUrl(`/api/file?path=${encodeURIComponent(downloadedWork.cover)}`)
+          : item.capa ? proxyUrl(item.capa, ref) : "";
         const pageIndex = Number.isFinite(Number(item.pageIndex)) ? Number(item.pageIndex) : 0;
         return `<div class="card">
           <div class="card-thumb">
@@ -5649,7 +5704,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (!globalLibraryData.length) { container.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Nenhum mang\u00e1 baixado ainda.</div>`; return; }
       container.innerHTML = globalLibraryData.map((obra, idx) => {
         const tid = `off-thumb-${prefix}-${idx}`;
-        const coverUrl = obra.cover ? apiUrl(`/api/file?path=${encodeURIComponent(obra.cover)}`) : getCachedCover(obra.manga);
+        const coverUrl = obra.cover ? localApiUrl(`/api/file?path=${encodeURIComponent(obra.cover)}`) : getCachedCover(obra.manga);
         if (!coverUrl) setTimeout(() => resolveOfflineCover(obra.manga, tid), 50);
         return `<div class="card" onclick="openOfflineManga(${idx})"><div class="card-thumb" id="${tid}">${coverUrl ? `<img src="${coverUrl}" alt="${esc(obra.manga)}" loading="lazy" />` : `<div class="card-no-img">Buscando capa...</div>`}<span class="source-tag source-offline">Offline</span></div><div class="card-body"><div class="card-title">${esc(obra.manga)} <span style="font-size:0.82em;color:var(--muted);font-weight:500;">(Offline)</span></div><div class="card-meta">${obra.items.length} cap\u00edtulo(s)</div><button class="btn btn-danger btn-sm" type="button" data-delete-offline-path="${esc(obra.manga)}" data-delete-offline-label="${esc(obra.manga)}" onclick="event.stopPropagation();deleteOfflineFromButton(this)">Apagar download</button></div></div>`;
       }).join("");
@@ -5660,6 +5715,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       homeLibraryRequest = fetchOfflineLibrary().then(library => {
         globalLibraryData = library;
         renderOfflineGrid("home-library-grid", "h");
+        loadHomeHistory();
+        loadRecentChapterHistory();
         return globalLibraryData;
       }).catch(err => {
         renderErrorPanel("home-library-grid", err, {
@@ -6149,7 +6206,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
         const response = await fetch("/api/library");
         if (!response.ok) throw new Error("Não foi possível carregar os downloads.");
         const data = await response.json();
-        const library = Array.isArray(data.library) ? data.library : [];
+        const remoteLibrary = Array.isArray(data.library) ? data.library : [];
+        const savedLibrary = await getOfflineLibrarySnapshot() || [];
+        const byTitle = new Map(savedLibrary.map(obra => [normalizeMangaTitle(obra.manga), obra]));
+        remoteLibrary.forEach(obra => {
+          const key = normalizeMangaTitle(obra.manga);
+          if (!key) return;
+          const saved = byTitle.get(key);
+          if (!saved) {
+            byTitle.set(key, obra);
+            return;
+          }
+          const items = new Map((saved.items || []).map(item => [item.rel_path, item]));
+          (obra.items || []).forEach(item => items.set(item.rel_path, { ...items.get(item.rel_path), ...item }));
+          byTitle.set(key, { ...saved, ...obra, cover: obra.cover || saved.cover, items: [...items.values()] });
+        });
+        const library = [...byTitle.values()];
         await saveOfflineLibrarySnapshot(library);
         return library;
       } catch (networkError) {
@@ -6171,11 +6243,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }) || null;
     }
 
+    async function ensureOfflineWorkDetails(title) {
+      if (await getOfflineWorkRecordByTitle(title)) return;
+      const match = await findOnlineMangaMatch(title);
+      if (!match) throw new Error("Detalhes da obra não encontrados para leitura offline.");
+      const response = await fetch(`/api/manga?url=${encodeURIComponent(match.url)}&source=${encodeURIComponent(match.fonte)}`);
+      if (!response.ok) throw new Error("Não foi possível salvar os detalhes da obra para leitura offline.");
+      await saveOfflineWorkRecord(await response.json());
+    }
+
     async function cacheOfflineFile(path) {
       if (!("caches" in window)) throw new Error("O cache offline não é compatível com este navegador.");
       const route = `/api/file?path=${encodeURIComponent(path)}`;
       const url = new URL(apiUrl(route), window.location.href);
-      const localUrl = new URL(route, window.location.href);
+      const localUrl = new URL(localApiUrl(route), window.location.href);
       const cache = await caches.open(OFFLINE_FILE_CACHE_NAME);
       const cached = await cache.match(localUrl.href) || await cache.match(url.href);
       if (cached) {
@@ -6193,6 +6274,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
     async function openOfflineFile(event, path, download = false) {
       event.preventDefault();
       event.stopPropagation();
+      const fileName = String(path).split(/[\\/]/).pop() || "download";
+      let fileHandle = null;
+      if (download && typeof window.showSaveFilePicker === "function") {
+        const extension = fileName.toLowerCase().endsWith(".zip") ? ".zip" : ".pdf";
+        const mimeType = extension === ".zip" ? "application/zip" : "application/pdf";
+        try {
+          fileHandle = await window.showSaveFilePicker({
+            suggestedName: `Syndra - ${fileName}`,
+            types: [{ description: extension === ".zip" ? "Arquivo ZIP" : "Documento PDF", accept: { [mimeType]: [extension] } }]
+          });
+        } catch (error) {
+          if (error.name === "AbortError") return;
+          showToast(error.message || "Não foi possível abrir o seletor de local.");
+          return;
+        }
+      }
       const popup = download ? null : window.open("about:blank", "_blank");
       if (!download && !popup) {
         showToast("Permita a abertura de novas abas para visualizar este arquivo.");
@@ -6207,7 +6304,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       try {
         const route = `/api/file?path=${encodeURIComponent(path)}`;
         const url = new URL(apiUrl(route), window.location.href);
-        const localUrl = new URL(route, window.location.href);
+        const localUrl = new URL(localApiUrl(route), window.location.href);
         let response = null;
         let cache = null;
         if ("caches" in window) {
@@ -6229,18 +6326,28 @@ HTML_PAGE = r"""<!DOCTYPE html>
           throw new Error("Este arquivo não está salvo neste dispositivo. Conecte-se ao Syndra para abri-lo.");
         }
 
-        const objectUrl = URL.createObjectURL(await response.blob());
+        const fileBlob = await response.blob();
         if (download) {
+          if (fileHandle) {
+            const writable = await fileHandle.createWritable();
+            await writable.write(fileBlob);
+            await writable.close();
+            showToast(`${fileName} salvo no dispositivo.`);
+            return;
+          }
+          const objectUrl = URL.createObjectURL(fileBlob);
           const link = document.createElement("a");
           link.href = objectUrl;
-          link.download = String(path).split(/[\\/]/).pop() || "download";
+          link.download = `Syndra - ${fileName}`;
           document.body.appendChild(link);
           link.click();
           link.remove();
           setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+          showToast("Arquivo enviado para os downloads do navegador.");
           return;
         }
 
+        const objectUrl = URL.createObjectURL(fileBlob);
         popup.location.replace(objectUrl);
         const cleanup = setInterval(() => {
           if (popup.closed) {
@@ -6261,7 +6368,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     async function cacheOfflineChapterPages(path) {
       const route = `/api/offline-chapter-pages?path=${encodeURIComponent(path)}`;
       const url = new URL(apiUrl(route), window.location.href);
-      const localUrl = new URL(route, window.location.href);
+      const localUrl = new URL(localApiUrl(route), window.location.href);
       const response = await fetch(url.href);
       if (!response.ok) throw new Error(`Não foi possível preparar as páginas de ${path}.`);
       const data = await response.json();
@@ -6273,6 +6380,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
         }));
       }
       return data.pages;
+    }
+
+    async function getCachedOfflineChapterPages(path) {
+      if (!("caches" in window)) return null;
+      const route = `/api/offline-chapter-pages?path=${encodeURIComponent(path)}`;
+      const cache = await caches.open(OFFLINE_API_CACHE_NAME);
+      const response = await cache.match(localApiUrl(route));
+      if (!response) return null;
+      const data = await response.json();
+      return Array.isArray(data.pages) && data.pages.length ? data : null;
     }
 
     async function cacheOfflineLibraryWork(obra) {
@@ -6298,6 +6415,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
         completed += batch.filter(result => result.status === "fulfilled" && result.value).length;
       }
       return completed;
+    }
+
+    async function removeTemporaryServerWork(title) {
+      const response = await fetch(`/api/library?path=${encodeURIComponent(title)}`, { method: "DELETE" });
+      if (!response.ok && response.status !== 404) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.detail || `Não foi possível remover a cópia temporária (HTTP ${response.status}).`);
+      }
     }
 
     async function removeOfflineLibraryCache(path) {
@@ -6404,15 +6529,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           const obra = library[index];
           buttons.forEach(button => { button.textContent = `Preparando ${index + 1}/${library.length}...`; });
           try {
-            let savedWork = await getOfflineWorkRecordByTitle(obra.manga);
-            if (!savedWork?.manga) {
-              const match = await findOnlineMangaMatch(obra.manga);
-              if (!match) throw new Error("Detalhes da obra não encontrados.");
-              const response = await fetch(`/api/manga?url=${encodeURIComponent(match.url)}&source=${encodeURIComponent(match.fonte)}`);
-              if (!response.ok) throw new Error("Não foi possível carregar os detalhes da obra.");
-              const manga = await response.json();
-              await saveOfflineWorkRecord(manga);
-            }
+            await ensureOfflineWorkDetails(obra.manga);
             cachedFiles += await cacheOfflineLibraryWork(obra);
           } catch (error) {
             failures.push(`${obra.manga}: ${error.message}`);
@@ -7354,7 +7471,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }
       container.innerHTML = globalLibraryData.map((obra, idx) => {
         const tid = `lib-thumb-${idx}`;
-        const coverUrl = obra.cover ? apiUrl(`/api/file?path=${encodeURIComponent(obra.cover)}`) : getCachedCover(obra.manga);
+        const coverUrl = obra.cover ? localApiUrl(`/api/file?path=${encodeURIComponent(obra.cover)}`) : getCachedCover(obra.manga);
         if (!coverUrl) setTimeout(() => resolveOfflineCover(obra.manga, tid), 50);
         return `<div class="card" onclick="openOfflineManga(${idx})"><div class="card-thumb" id="${tid}">${coverUrl ? `<img src="${coverUrl}" alt="${esc(obra.manga)}" loading="lazy" />` : `<div class="card-no-img">Buscando capa...</div>`}<span class="source-tag source-offline">Offline</span></div><div class="card-body"><div class="card-title">${esc(obra.manga)} <span style="font-size:0.82em;color:var(--muted);font-weight:500;">(Offline)</span></div><div class="card-meta">${obra.items.length} cap\u00edtulo(s)</div><button class="btn btn-danger btn-sm" type="button" data-delete-offline-path="${esc(obra.manga)}" data-delete-offline-label="${esc(obra.manga)}" onclick="event.stopPropagation();deleteOfflineFromButton(this)">Apagar download</button></div></div>`;
       }).join("");
@@ -7390,7 +7507,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       const fallbackCover = getCachedCover(obra.manga);
       container.innerHTML = obra.items.map(it => {
         const isFile = it.type !== "folder";
-        const thumbUrl = it.cover ? apiUrl(`/api/file?path=${encodeURIComponent(it.cover)}`) : fallbackCover;
+        const thumbUrl = it.cover ? localApiUrl(`/api/file?path=${encodeURIComponent(it.cover)}`) : fallbackCover;
         return `<div class="netflix-card"><div class="netflix-thumb" style="aspect-ratio:3/4;background:#e2e8f0;">${thumbUrl ? `<img src="${thumbUrl}" alt="${esc(it.name)}" loading="lazy" />` : `<div class="card-no-img">Sem pr\u00e9via</div>`}<span class="netflix-badge">${it.items_count ? it.items_count + ' p\u00e1gs' : esc(it.type.toUpperCase())}</span></div><div class="netflix-body" style="flex-direction:column;align-items:flex-start;gap:8px;"><strong class="netflix-title" style="width:100%;white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;height:2.6em;line-height:1.3;" title="${esc(it.name)}">${esc(it.name)}</strong><div style="display:flex;width:100%;justify-content:space-between;align-items:center;"><span style="font-size:0.78rem;color:var(--muted);">${it.size_kb} KB</span>${isFile ? `<a class="btn btn-sm btn-success" href="${apiUrl(`/api/file?path=${encodeURIComponent(it.rel_path)}`)}" target="_blank" rel="noopener" data-offline-file-path="${esc(it.rel_path)}" onclick="openOfflineFile(event, this.dataset.offlineFilePath, ${it.type !== "pdf"})">${ico("globe")} Abrir</a>` : `<span class="pill">Pasta</span>`}</div><button class="btn btn-sm btn-danger" type="button" style="width:100%;" data-delete-offline-path="${esc(it.rel_path)}" data-delete-offline-label="${esc(it.name)}" onclick="event.stopPropagation();deleteOfflineFromButton(this)">Apagar ${isFile ? "arquivo" : "pasta"}</button></div></div>`;
       }).join("");
       document.getElementById("library-modal").classList.remove("hidden");
@@ -7731,7 +7848,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <button class="btn btn-sm btn-secondary" onclick="selectRange()">Faixa</button>
               <select id="batch-format" class="select-input" style="padding:7px 10px; font-size:0.88rem;">
                 <option value="pdf">PDF</option>
-                <option value="pdf_imagens">PDF + Imagens</option>
+                <option value="pdf_imagens" selected>PDF + Imagens</option>
                 <option value="imagens">Apenas Imagens</option>
                 <option value="zip">ZIP</option>
               </select>
@@ -7840,12 +7957,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
       if (isReaderFullscreen(reader)) reader.scrollTo({ top: 0, behavior: "smooth" });
       else window.scrollTo({ top: 0, behavior: "smooth" });
       try {
-        const pagesUrl = offlinePath
-          ? apiUrl(`/api/offline-chapter-pages?path=${encodeURIComponent(offlinePath)}`)
-          : `/api/chapter-pages?url=${encodeURIComponent(url)}&source=${encodeURIComponent(currentManga.fonte)}`;
-        const response = await fetch(pagesUrl);
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.detail || "Não foi possível carregar as páginas.");
+        let data = offlinePath ? await getCachedOfflineChapterPages(offlinePath) : null;
+        if (!data) {
+          const pagesUrl = offlinePath
+            ? apiUrl(`/api/offline-chapter-pages?path=${encodeURIComponent(offlinePath)}`)
+            : `/api/chapter-pages?url=${encodeURIComponent(url)}&source=${encodeURIComponent(currentManga.fonte)}`;
+          const response = await fetch(pagesUrl);
+          data = await response.json();
+          if (!response.ok) throw new Error(data.detail || "Não foi possível carregar as páginas.");
+        }
         if (requestId !== chapterReader.requestId) {
           releaseDailyWebRead(reservation);
           return;
@@ -8066,7 +8186,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       const page = chapterReader.pages[index];
       if (!page) return "";
       return chapterReader.offlinePath
-        ? apiUrl(`/api/file?path=${encodeURIComponent(page)}`)
+        ? localApiUrl(`/api/file?path=${encodeURIComponent(page)}`)
         : proxyUrl(page, currentManga?.fonte === "GoMangas" ? "https://gomangas.com/" : chapterReader.url);
     }
 
@@ -8606,20 +8726,39 @@ HTML_PAGE = r"""<!DOCTYPE html>
         document.getElementById("tasks-badge").textContent = activeCount > 0 ? activeCount : tasks.length;
         renderTasks(tasks);
         const completedTasks = tasks.filter(t => (t.status === "completed" || t.status === "partial") && t.files?.length);
-        const newCompletedTasks = completedTasks.filter(t => !refreshedDownloadTasks.has(t.id));
-        completedTasks.forEach(t => refreshedDownloadTasks.add(t.id));
+        const now = Date.now();
+        const newCompletedTasks = completedTasks.filter(t =>
+          !refreshedDownloadTasks.has(t.id) && now >= (downloadCacheRetryAt.get(t.id) || 0)
+        );
         if (newCompletedTasks.length) {
           await loadHomeLibrary();
           for (const task of newCompletedTasks) {
             const downloadedWork = findDownloadedManga(task.manga_titulo);
-            if (!downloadedWork) continue;
             try {
+              if (!downloadedWork) throw new Error("Os arquivos concluídos ainda não apareceram na Biblioteca.");
               const cachedFiles = await cacheOfflineLibraryWork(downloadedWork);
+              await ensureOfflineWorkDetails(downloadedWork.manga);
+              refreshedDownloadTasks.add(task.id);
+              downloadCacheRetryAt.delete(task.id);
               showToast(`${downloadedWork.manga}: arquivos preparados para uso offline (${cachedFiles} novos).`);
+              const sameWorkActive = tasks.some(other =>
+                normalizeMangaTitle(other.manga_titulo) === normalizeMangaTitle(task.manga_titulo) &&
+                (other.status === "queued" || other.status === "running")
+              );
+              if (!sameWorkActive) {
+                try {
+                  await removeTemporaryServerWork(downloadedWork.manga);
+                } catch (cleanupError) {
+                  console.warn("A cópia do servidor não pôde ser removida após o cache local.", cleanupError);
+                }
+              }
             } catch (error) {
+              downloadCacheRetryAt.set(task.id, Date.now() + 30000);
               showToast(`Download concluído, mas não foi possível salvar tudo offline: ${error.message}`);
             }
           }
+          loadHomeHistory();
+          loadRecentChapterHistory();
           if (currentManga) {
             currentOfflineWork = findDownloadedManga(currentOfflineWork?.manga || currentManga.titulo);
             renderChaptersList();
